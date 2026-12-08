@@ -38,10 +38,20 @@ Parameters:
     Default: blog/BLOG_TPCDS-TEST-3T-partitioned/store_sales/
   GlueDatabaseName:
     Description: >
-      Glue database the Spark script creates and writes tables into.
-      Must match PQT_DATABASE_NAME in the Spark script.
+      Glue database this stack creates (IAM-only access control) and the Spark
+      script writes tables into. Must not already exist, and must match
+      PQT_DATABASE_NAME in the Spark script. Deleting the stack deletes it.
     Type: String
     Default: blogdb
+  GrantDescribeOnDefaultDatabase:
+    Description: >
+      Spark's Glue metastore client checks the account's "default" database at
+      startup. If Lake Formation governs "default" in this account, set "true"
+      to grant the job role DESCRIBE on it (the deployer must be a Lake
+      Formation admin). If Lake Formation is not in use, set "false".
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
   JobTimeoutSeconds:
     Description: >
       Maximum time the stack waits for the EMR Serverless job to finish before
@@ -51,6 +61,8 @@ Parameters:
     MinValue: 600
     MaxValue: 43200
 
+Conditions:
+  DoGrantDescribeOnDefault: !Equals [!Ref GrantDescribeOnDefaultDatabase, 'true']
 Resources:
 
   # ---------------------------------------------------------------------------
@@ -129,6 +141,66 @@ Resources:
         IdleTimeoutMinutes: 15
 
   # ---------------------------------------------------------------------------
+  # Glue database for the blog tables, kept out of Lake Formation:
+  # - CreateTableDefaultPermissions = IAM_ALLOWED_PRINCIPALS makes every table
+  #   the job creates IAM-only ("Use only IAM access control for new tables").
+  # - BlogDatabaseIamAllowedPrincipals grants IAM_ALLOWED_PRINCIPALS on the
+  #   database itself, which accounts that use Lake Formation don't add.
+  # Only this database is affected; no account-level settings are changed.
+  # ---------------------------------------------------------------------------
+  BlogDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref GlueDatabaseName
+        Description: Source tables for the S3 Tables migration blog post
+        LocationUri: !Sub 's3://${DataBucket}/data/${GlueDatabaseName}/'
+        CreateTableDefaultPermissions:
+          - Principal:
+              DataLakePrincipalIdentifier: IAM_ALLOWED_PRINCIPALS
+            Permissions: [ALL]
+
+  BlogDatabaseIamAllowedPrincipals:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Properties:
+      Catalog: !Ref AWS::AccountId
+      Principal:
+        DataLakePrincipalIdentifier: IAM_ALLOWED_PRINCIPALS
+      Resource:
+        Database:
+          CatalogId: !Ref AWS::AccountId
+          Name: !Ref BlogDatabase
+      Permissions: [ALL]
+      PermissionsWithGrantOption: []
+
+  # Spark's Glue metastore client calls GetDatabase on "default" at startup.
+  # Grants only DESCRIBE, only to this stack's job role; removed on stack delete.
+  JobRoleDescribeDefaultDatabase:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Condition: DoGrantDescribeOnDefault
+    Properties:
+      Catalog: !Ref AWS::AccountId
+      Principal:
+        DataLakePrincipalIdentifier: !GetAtt EMRServerlessJobRole.Arn
+      Resource:
+        Database:
+          CatalogId: !Ref AWS::AccountId
+          Name: default
+      Permissions: [DESCRIBE]
+      PermissionsWithGrantOption: []
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch log group for the Spark job's driver/executor logs, so a failure
+  # reason (stderr/stdout) can be read without access to EMR managed storage.
+  # ---------------------------------------------------------------------------
+  EMRJobLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/emr-serverless/${AWS::StackName}
+      RetentionInDays: 30
+
+  # ---------------------------------------------------------------------------
   # EMR Serverless job execution role.
   # Assumable only by EMR Serverless, and only for this application.
   # S3 and Glue access scoped to exactly what the Spark script touches.
@@ -151,6 +223,21 @@ Resources:
               ArnLike:
                 aws:SourceArn: !GetAtt EMRServerlessApplication.Arn
       Policies:
+        - PolicyName: WriteJobLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !GetAtt EMRJobLogGroup.Arn
+                  - !Sub '${EMRJobLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
         - PolicyName: ReadScript
           PolicyDocument:
             Version: '2012-10-17'
@@ -350,6 +437,7 @@ Resources:
                           'com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory'
                       )
                       data_bucket = props['DataBucket']
+                      log_group = props['JobLogGroup']
                       response = emr.start_job_run(
                           applicationId=app_id,
                           executionRoleArn=job_role_arn,
@@ -362,7 +450,16 @@ Resources:
                           },
                           configurationOverrides={
                               'monitoringConfiguration': {
-                                  'managedPersistenceMonitoringConfiguration': {'enabled': True}
+                                  'managedPersistenceMonitoringConfiguration': {'enabled': True},
+                                  'cloudWatchLoggingConfiguration': {
+                                      'enabled': True,
+                                      'logGroupName': log_group,
+                                      'logStreamNamePrefix': 'spark',
+                                      'logTypes': {
+                                          'SPARK_DRIVER': ['STDERR', 'STDOUT'],
+                                          'SPARK_EXECUTOR': ['STDERR']
+                                      }
+                                  }
                               }
                           }
                       )
@@ -380,14 +477,19 @@ Resources:
     DependsOn:
       - JobCompletionRule
       - JobCompletionSignalerPermission
+      - BlogDatabaseIamAllowedPrincipals
     Version: "1.0"
     Properties:
       ServiceToken: !GetAtt StartParquetJobFunction.Arn
+      # Ordering only: a conditional resource can't go in DependsOn, so this
+      # reference makes the job wait for the optional "default" grant.
+      DefaultDbGrant: !If [DoGrantDescribeOnDefault, !Ref JobRoleDescribeDefaultDatabase, 'skipped']
       ApplicationId: !Ref EMRServerlessApplication
       JobRoleArn: !GetAtt EMRServerlessJobRole.Arn
       ScriptBucketName: !Ref ScriptBucketName
       ScriptKey: !Ref ScriptKey
       DataBucket: !Ref DataBucket
+      JobLogGroup: !Ref EMRJobLogGroup
 
   # ---------------------------------------------------------------------------
   # Wait for the EMR Serverless job to reach a terminal state.
@@ -395,7 +497,10 @@ Resources:
   # A custom resource can wait at most 1 hour, which is too short for this job.
   # Instead, an EventBridge rule catches the job's terminal state change and a
   # small Lambda signals this WaitCondition (up to 12 hours). SUCCESS lets the
-  # stack complete; FAILED/CANCELLED fails it.
+  # stack complete; FAILED/CANCELLED fails it. To keep the resources (and
+  # resubmit just the job) after a failure, create the stack with rollback
+  # disabled (`--disable-rollback` / "Preserve successfully provisioned
+  # resources").
   # ---------------------------------------------------------------------------
   JobCompleteHandle:
     Type: AWS::CloudFormation::WaitConditionHandle
@@ -434,6 +539,13 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: !GetAtt JobCompletionSignalerLogGroup.Arn
+        - PolicyName: ReadJobRun
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: emr-serverless:GetJobRun
+                Resource: !Sub '${EMRServerlessApplication.Arn}/jobruns/*'
 
   JobCompletionSignalerFunction:
     Type: AWS::Lambda::Function
@@ -448,11 +560,13 @@ Resources:
       Environment:
         Variables:
           WAIT_HANDLE_URL: !Ref JobCompleteHandle
+          JOB_LOG_GROUP: !Ref EMRJobLogGroup
       Code:
         ZipFile: |
           import json
           import os
           import urllib.request
+          import boto3
 
           def handler(event, context):
               print('EVENT:[{}]'.format(json.dumps(event)))
@@ -461,9 +575,27 @@ Resources:
               job_run_id = detail.get('jobRunId', 'unknown')
 
               status = 'SUCCESS' if state == 'SUCCESS' else 'FAILURE'
+              reason = f'EMR Serverless job {job_run_id} finished with state {state}.'
+              if status == 'FAILURE':
+                  app_id = detail.get('applicationId', 'unknown')
+                  # The state-change event has no failure text; GetJobRun does.
+                  state_details = 'no details provided'
+                  try:
+                      run = boto3.client('emr-serverless').get_job_run(
+                          applicationId=app_id, jobRunId=job_run_id)['jobRun']
+                      state_details = ' '.join(
+                          (run.get('stateDetails') or 'no details provided').split())
+                  except Exception as e:
+                      print(f'GetJobRun failed: {e}')
+                      state_details = f'could not read job details ({type(e).__name__})'
+                  reason += (
+                      f' Details: {state_details[:1500]}'
+                      f' | Full driver stderr: CloudWatch log group {os.environ["JOB_LOG_GROUP"]},'
+                      f' stream prefix spark/applications/{app_id}/jobs/{job_run_id}/SPARK_DRIVER/stderr'
+                  )
               body = json.dumps({
                   'Status': status,
-                  'Reason': f'EMR Serverless job {job_run_id} finished with state {state}',
+                  'Reason': reason[:2500],
                   'UniqueId': job_run_id,
                   'Data': state or 'UNKNOWN',
               }).encode('utf-8')
